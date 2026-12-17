@@ -18,82 +18,129 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install JDK 17
-        uses: actions/setup-java@v5
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Extract MailGen ZIP
-        shell: bash
-        run: |
-          set -euo pipefail
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
-          ZIP_FILE=$(find . -maxdepth 2 -type f -iname "*.zip" \
-            -not -path "./.git/*" | head -n 1)
-
-          if [ -z "$ZIP_FILE" ]; then
-            echo "::error::ZIP archive not found!"
-            exit 1
-          fi
-
-          mkdir -p extracted
-          unzip -oq "$ZIP_FILE" -d extracted
-          echo "Archive extracted: $ZIP_FILE"
-
-      - name: Locate Android project
+      # The repository may contain the whole Android project or a ZIP
+      # containing the project. This step supports either layout.
+      - name: Find and prepare Android project
         id: project
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
 
-          SETTINGS=$(find extracted -type f \
-            \( -name settings.gradle -o -name settings.gradle.kts \) \
-            | head -n 1)
+          WORK_DIR="$GITHUB_WORKSPACE/.mailgen-build"
+          mkdir -p "$WORK_DIR"
 
-          if [ -z "$SETTINGS" ]; then
-            echo "::error::settings.gradle not found!"
-            find extracted -maxdepth 5 -type f | head -n 100
+          # First check whether the repository itself is an Android project.
+          PROJECT_DIR=""
+          if { [ -f "$GITHUB_WORKSPACE/settings.gradle" ] || [ -f "$GITHUB_WORKSPACE/settings.gradle.kts" ]; } \
+             && { [ -f "$GITHUB_WORKSPACE/app/build.gradle" ] || [ -f "$GITHUB_WORKSPACE/app/build.gradle.kts" ]; }; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          else
+            # Otherwise inspect every ZIP and select one that actually contains
+            # both Gradle settings and the Android app module.
+            while IFS= read -r -d '' ZIP_FILE; do
+              echo "Inspecting archive: $ZIP_FILE"
+              if ! unzip -Z1 "$ZIP_FILE" > "$WORK_DIR/archive-list.txt"; then
+                echo "Skipping unreadable archive: $ZIP_FILE"
+                continue
+              fi
+
+              SETTINGS_PATH="$(grep -E '(^|/)settings\.gradle(\.kts)?$' "$WORK_DIR/archive-list.txt" | head -n 1 || true)"
+              [ -n "$SETTINGS_PATH" ] || continue
+
+              PROJECT_PREFIX="${SETTINGS_PATH%settings.gradle}"
+              if [[ "$SETTINGS_PATH" == *.kts ]]; then
+                PROJECT_PREFIX="${SETTINGS_PATH%settings.gradle.kts}"
+              fi
+
+              if ! grep -Fxq "${PROJECT_PREFIX}app/build.gradle" "$WORK_DIR/archive-list.txt" \
+                 && ! grep -Fxq "${PROJECT_PREFIX}app/build.gradle.kts" "$WORK_DIR/archive-list.txt"; then
+                continue
+              fi
+
+              echo "Selected archive: $ZIP_FILE"
+              unzip -oq "$ZIP_FILE" -d "$WORK_DIR/extracted"
+              PROJECT_DIR="$WORK_DIR/extracted/${PROJECT_PREFIX%/}"
+              break
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 3 -type f -iname '*.zip' \
+              -not -path '*/.git/*' -print0)
+          fi
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::Could not find a ZIP containing settings.gradle(.kts) and app/build.gradle(.kts), or an Android project in the repository root."
+            echo "Repository files:"
+            find "$GITHUB_WORKSPACE" -maxdepth 4 -type f | sort | head -n 250
             exit 1
           fi
 
-          PROJECT_DIR=$(dirname "$SETTINGS")
+          echo "Android project directory: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
 
-          if [ ! -f "$PROJECT_DIR/app/build.gradle" ] && \
-             [ ! -f "$PROJECT_DIR/app/build.gradle.kts" ]; then
-            echo "::error::app/build.gradle not found!"
-            exit 1
-          fi
+          echo "Gradle files:"
+          find "$PROJECT_DIR" -maxdepth 3 -type f \
+            \( -name 'settings.gradle' -o -name 'settings.gradle.kts' \
+               -o -name 'build.gradle' -o -name 'build.gradle.kts' \
+               -o -name 'gradle-wrapper.properties' \) -print
 
-          echo "dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
-          echo "Found project: $PROJECT_DIR"
-
-      - name: Setup Gradle 8.9
-        uses: gradle/actions/setup-gradle@v6
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Build APK
+      - name: Check Android SDK packages
+        shell: bash
         run: |
-          gradle --no-daemon \
-            -p "${{ steps.project.outputs.dir }}" \
-            assembleDebug
+          set -Eeuo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
+          cd "$PROJECT_DIR"
+
+          # Use the project's wrapper when supplied; otherwise use Gradle 8.9.
+          if [ -f "./gradlew" ]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon clean assembleDebug
+          else
+            gradle --no-daemon clean assembleDebug
+          fi
 
       - name: Verify APK
+        id: apk
+        shell: bash
         run: |
-          APK="${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk"
+          set -Eeuo pipefail
+          PROJECT_DIR="${{ steps.project.outputs.project_dir }}"
+          APK="$(find "$PROJECT_DIR" -type f -path '*/build/outputs/apk/debug/*.apk' \
+            ! -name '*-androidTest*.apk' | head -n 1)"
 
-          if [ ! -f "$APK" ]; then
-            echo "::error::APK was not generated!"
+          if [ -z "$APK" ]; then
+            echo "::error::Build finished but no debug APK was found."
+            find "$PROJECT_DIR" -type f -name '*.apk' -print
             exit 1
           fi
 
-          ls -lh "$APK"
+          mkdir -p "$GITHUB_WORKSPACE/apk-output"
+          cp "$APK" "$GITHUB_WORKSPACE/apk-output/MailGen-debug.apk"
+          echo "APK_PATH=$GITHUB_WORKSPACE/apk-output/MailGen-debug.apk" >> "$GITHUB_ENV"
+          ls -lh "$GITHUB_WORKSPACE/apk-output/MailGen-debug.apk"
 
-      - name: Upload APK
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MailGen-2.2-APK
-          path: ${{ steps.project.outputs.dir }}/app/build/outputs/apk/debug/app-debug.apk
+          name: MailGen-debug-APK
+          path: apk-output/MailGen-debug.apk
           if-no-files-found: error
           retention-days: 14
